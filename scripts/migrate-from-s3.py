@@ -421,17 +421,13 @@ class Migration:
                           if item.key.endswith(suffix) and self.in_shard(item.key)]
                 # Only keys not seen before need work (with --relist, most
                 # are known; unfinished ones were queued above already).
-                known = set()
-                if wanted:
-                    marks = ",".join("?" * len(wanted))
-                    known = {row[0] for row in writer.execute(
-                        f"SELECT key FROM objects WHERE key IN ({marks})",
-                        [item.key for item in wanted])}
-                new = [item for item in wanted if item.key not in known]
+                # One insert per key, not one "IN (?, ?, ...)" for the page:
+                # a 1000-key page exceeds the 999-variable limit of SQLite
+                # before 3.32. An ignored insert changes no row.
                 writer.execute("BEGIN IMMEDIATE")
-                writer.executemany(
+                new = [item for item in wanted if writer.execute(
                     "INSERT OR IGNORE INTO objects (key, size) VALUES (?, ?)",
-                    [(item.key, item.size) for item in new])
+                    (item.key, item.size)).rowcount == 1]
                 if keys:
                     start_after = keys[-1]
                     self.state.set(writer, "listed_after", start_after)
