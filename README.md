@@ -227,6 +227,9 @@ scripts/migrate-from-s3.py \
   (no temporary files), and the SHA-512 of the bytes read from S3 must match
   the integrity Noodle reports. Damaged tarballs (400) and different tarballs
   of an existing version (409) are recorded and written to `--failures`.
+  Rejected tarballs are not retried on later runs; `--retry-rejected` uploads
+  them again, e.g. after upgrading Noodle to a version that accepts them or
+  raising `Noodle__MaxTarballBytes` (413).
 * **Fast.** The bucket is listed while uploading; `--parallel` uploads run at
   a time over kept-alive connections; `--noodle-url` can be repeated to spread
   the load over several instances. One copy of the script handles about 800

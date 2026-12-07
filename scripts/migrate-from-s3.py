@@ -37,7 +37,8 @@ Every upload is checked: the SHA-512 of the bytes read from S3 must match the
 integrity Noodle reports. Tarballs Noodle rejects (damaged, no package.json)
 or that conflict with a different tarball of the same version are recorded
 and listed with --failures; transient errors are retried, and what still
-failed is retried on the next run.
+failed is retried on the next run. Rejected tarballs stay rejected on later
+runs; --retry-rejected uploads them again (e.g. after upgrading Noodle).
 
 Needs Python 3.9+ and nothing outside the standard library. S3 is addressed
 path style (MinIO's default); TLS certificates are checked against the system
@@ -654,6 +655,14 @@ class Migration:
                 file=sys.stderr)
         if not self.args.list_only:
             self.check_noodle()
+        if self.args.retry_rejected:
+            # Back in the queue; whatever Noodle still rejects is recorded
+            # as rejected again.
+            retried = self.state.db.execute(
+                "UPDATE objects SET status = 'pending' WHERE status = 'rejected'").rowcount
+            print(f"Retrying {retried:,} rejected tarballs", file=sys.stderr)
+            # They are no longer done; the progress line counts them anew.
+            self.stats = Stats(self.state.counts())
         self.producer_finished = threading.Event()
         self.writer_stop = threading.Event()
         self.progress_stop = threading.Event()
@@ -771,6 +780,10 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
     parser.add_argument("--relist", action="store_true",
                         help="list the bucket again from the start and copy what was added "
                              "since (e.g. right before switching over)")
+    parser.add_argument("--retry-rejected", action="store_true",
+                        help="upload the tarballs Noodle rejected in earlier runs (HTTP 400 "
+                             "or 413) again, e.g. after upgrading Noodle or raising its size "
+                             "limit")
     parser.add_argument("--failures", help="write conflicts, rejections and failures to this TSV")
     parser.add_argument("--progress", type=float, default=10,
                         help="seconds between progress lines (default: %(default)s)")
@@ -787,6 +800,8 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
             if not value]
     if missing:
         parser.error("missing " + ", ".join(missing))
+    if args.retry_rejected and args.list_only:
+        parser.error("--retry-rejected uploads, so it cannot be combined with --list-only")
     if args.parallel < 1 or args.retries < 1:
         parser.error("--parallel and --retries must be at least 1")
     try:
