@@ -86,6 +86,90 @@ public sealed class UploadTests {
     Assert.DoesNotContain(noodle.Store.Keys, k => k.StartsWith("packages/"));
   }
 
+  /// <summary>
+  ///   npm versions of 2011 and 2012 padded tarballs with zeros after the
+  ///   gzip data, to a multiple of 10 KiB. The registry serves them as they
+  ///   are and npm installs them.
+  /// </summary>
+  [Theory]
+  [InlineData(
+    "zmq",
+    "1.0.3",
+    "sha512-wssDu0IG5nhXB2E7nsfiyXPGJTQPFAi7OKisniZLMZTxmdMUHeNcwzbJ9cf+dt4qRwlUg6rw5SA/t84ru8MEhA==",
+    "3af9a52103c125b8de16a60c2219fdb692d7966a"
+  )]
+  [InlineData(
+    "express",
+    "2.5.8",
+    "sha512-BRmcCveTPqm7+AAHN8Ak3dzEoIvbB6xOutoZVZ6rRGgccYsVXqODIzJASdvkswI4B+Qg90miT5/ZBB8FJ7Q9+Q==",
+    "f166b55d4e8c6d2307ef88ad1768209613f7452a"
+  )]
+  public async Task ZeroPaddedLegacyTarballsAreAccepted(string name,
+    string version,
+    string integrity,
+    string shasum) {
+    await using NoodleFactory noodle = await new NoodleFactory().StartAsync();
+    byte[] tarball = TestTarballs.Real($"{name}-{version}.tgz");
+    Assert.Equal(0, tarball.Length % 10240);
+    Assert.Equal(0, tarball[^1]);
+    using HttpResponseMessage response = await noodle.UploadAsync(tarball);
+    Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+
+    // The values registry.npmjs.org has: the padding is part of the bytes.
+    JsonElement manifest = await noodle.GetJsonAsync($"/{name}/{version}");
+    JsonElement dist = manifest.GetProperty("dist");
+    Assert.Equal(integrity, dist.GetProperty("integrity").GetString());
+    Assert.Equal(shasum, dist.GetProperty("shasum").GetString());
+    using HttpResponseMessage download =
+      await noodle.GetAsync($"/{name}/-/{name}-{version}.tgz");
+    Assert.Equal(tarball, await download.Content.ReadAsByteArrayAsync());
+  }
+
+  [Theory]
+  [InlineData(1)]
+  [InlineData(8)]
+  [InlineData(9)]
+  [InlineData(10240)]
+  public async Task ZerosAfterTheGzipDataAreIgnored(int zeros) {
+    await using NoodleFactory noodle = await new NoodleFactory().StartAsync();
+    byte[] tarball = [
+      .. TestTarballs.Real("express-5.1.0.tgz"),
+      .. new byte[zeros]
+    ];
+    using HttpResponseMessage response = await noodle.UploadAsync(tarball);
+    Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+  }
+
+  /// <summary>
+  ///   Cut into the gzip data of a padded tarball, with and without zeros
+  ///   in place of what is missing (a file that was preallocated and only
+  ///   partly written).
+  /// </summary>
+  [Theory]
+  [InlineData(1, false)]
+  [InlineData(1, true)]
+  [InlineData(4, true)]
+  [InlineData(8, false)]
+  [InlineData(8, true)]
+  [InlineData(9, true)]
+  [InlineData(100, false)]
+  [InlineData(100, true)]
+  [InlineData(5000, true)]
+  public async Task TruncatedPaddedTarballsAreRejected(int cut,
+    bool zero_filled) {
+    await using NoodleFactory noodle = await new NoodleFactory().StartAsync();
+    byte[] tarball = TestTarballs.Real("zmq-1.0.3.tgz");
+    // The last non-zero byte belongs to the gzip trailer.
+    int end = Array.FindLastIndex(tarball, b => b != 0) + 1;
+    byte[] damaged = zero_filled
+                       ? new byte[tarball.Length]
+                       : new byte[end - cut];
+    tarball.AsSpan(0, end - cut).CopyTo(damaged);
+    using HttpResponseMessage response = await noodle.UploadAsync(damaged);
+    Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+    Assert.DoesNotContain(noodle.Store.Keys, k => k.StartsWith("tarballs/"));
+  }
+
   [Fact]
   public async Task CorruptedAndNonTarballsAreRejected() {
     await using NoodleFactory noodle = await new NoodleFactory().StartAsync();
@@ -94,6 +178,8 @@ public sealed class UploadTests {
     flipped[flipped.Length / 2] ^= 0x55;
     foreach (byte[] bad in new[] {
                flipped,
+               // Only zeros may follow the gzip data.
+               [.. tarball, .. "trailing"u8.ToArray()],
                "not a tarball at all"u8.ToArray(),
                Gzip("just text, no tar"u8.ToArray()),
                TestTarballs.Pack(

@@ -67,6 +67,10 @@ public static class TarballInspector {
 
   private const int C_MAX_ENTRIES_ = 1_000_000;
 
+  private const int C_GZIP_HEADER_BYTES_ = 10;
+
+  private const int C_GZIP_TRAILER_BYTES_ = 8;
+
   public static TarballContents Inspect(string path, long max_unpacked_bytes) {
     using FileStream file = File.OpenRead(path);
     if (file.Length < 18) {
@@ -79,24 +83,23 @@ public static class TarballInspector {
       throw new InvalidTarballException("Not a gzip file (.tgz).");
     }
 
-    // gzip's trailer: CRC-32 and length (mod 2^32) of the uncompressed data.
-    Span<byte> trailer = stackalloc byte[8];
-    file.Seek(-8, SeekOrigin.End);
-    file.ReadExactly(trailer);
-    uint expected_crc = BinaryPrimitives.ReadUInt32LittleEndian(trailer);
-    uint expected_length =
-      BinaryPrimitives.ReadUInt32LittleEndian(trailer[4..]);
     file.Seek(0, SeekOrigin.Begin);
 
     try {
-      using GZipStream gzip = new(file, CompressionMode.Decompress);
-      using CheckedStream checked_stream = new(gzip, max_unpacked_bytes);
-      TarballContents contents = ReadArchive(checked_stream);
-      // The tar end marker is not the end of the gzip stream: read the rest,
-      // or the trailer cannot be checked.
-      checked_stream.Drain();
-      if (checked_stream.Crc != expected_crc ||
-          (uint)checked_stream.BytesRead != expected_length) {
+      TarballContents contents;
+      uint crc;
+      long length;
+      using (GZipStream gzip = new(file, CompressionMode.Decompress, true))
+      using (CheckedStream checked_stream = new(gzip, max_unpacked_bytes)) {
+        contents = ReadArchive(checked_stream);
+        // The tar end marker is not the end of the gzip stream: read the
+        // rest, or the trailer cannot be checked.
+        checked_stream.Drain();
+        crc = checked_stream.Crc;
+        length = checked_stream.BytesRead;
+      }
+
+      if (!EndsWithTrailer(file, crc, (uint)length)) {
         throw new InvalidTarballException(
           "The tarball is damaged or truncated (gzip checksum mismatch)."
         );
@@ -114,6 +117,64 @@ public static class TarballInspector {
     } catch (EndOfStreamException) {
       throw new InvalidTarballException("The tarball is truncated.");
     }
+  }
+
+  /// <summary>
+  ///   Whether the file holds the gzip trailer (CRC-32 and length mod 2^32)
+  ///   of what was unpacked, followed by nothing but zero bytes.
+  /// </summary>
+  /// <remarks>
+  ///   .NET's GZipStream reports a file that ends before the trailer as a
+  ///   normal end of data, so a truncated file is only noticed here: its
+  ///   trailer is missing. The trailer is not always the last 8 bytes:
+  ///   npm versions of 2011 and 2012 padded tarballs with zeros to a multiple
+  ///   of 10 KiB (express 2.5.8, zmq 1.0.3). gzip and npm ignore that
+  ///   padding, and so does Noodle.
+  /// </remarks>
+  private static bool EndsWithTrailer(FileStream file, uint crc, uint length) {
+    Span<byte> expected = stackalloc byte[C_GZIP_TRAILER_BYTES_];
+    BinaryPrimitives.WriteUInt32LittleEndian(expected, crc);
+    BinaryPrimitives.WriteUInt32LittleEndian(expected[4..], length);
+    long zeros = CountTrailingZeros(file);
+    // The trailer may end in zeros itself (the length of a tar mostly does),
+    // but its last non-zero byte has to be the file's last non-zero byte.
+    int trailer_zeros = C_GZIP_TRAILER_BYTES_ -
+                        (expected.LastIndexOfAnyExcept((byte)0) + 1);
+    if (trailer_zeros == C_GZIP_TRAILER_BYTES_) {
+      return zeros >= C_GZIP_TRAILER_BYTES_;
+    }
+
+    if (zeros < trailer_zeros) {
+      return false;
+    }
+
+    long start = file.Length - zeros + trailer_zeros - C_GZIP_TRAILER_BYTES_;
+    if (start < C_GZIP_HEADER_BYTES_) {
+      return false;
+    }
+
+    Span<byte> actual = stackalloc byte[C_GZIP_TRAILER_BYTES_];
+    file.Seek(start, SeekOrigin.Begin);
+    file.ReadExactly(actual);
+    return actual.SequenceEqual(expected);
+  }
+
+  private static long CountTrailingZeros(FileStream file) {
+    Span<byte> buffer = stackalloc byte[4096];
+    long end = file.Length;
+    while (end > 0) {
+      int count = (int)Math.Min(buffer.Length, end);
+      file.Seek(end - count, SeekOrigin.Begin);
+      file.ReadExactly(buffer[..count]);
+      int last = buffer[..count].LastIndexOfAnyExcept((byte)0);
+      if (last >= 0) {
+        return file.Length - (end - count + last + 1);
+      }
+
+      end -= count;
+    }
+
+    return file.Length;
   }
 
   private static TarballContents ReadArchive(Stream stream) {

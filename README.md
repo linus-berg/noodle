@@ -164,7 +164,10 @@ curl -X PUT -H "Authorization: Bearer $KEY" --data-binary @express-5.1.0.tgz "$N
 
 Every byte of the gzip stream and the tar archive is read before anything is
 stored, and the gzip checksum is verified, so damaged or truncated files are
-rejected rather than served.
+rejected rather than served. Zero bytes after the gzip data are allowed, as
+gzip and npm allow them: npm versions of 2011 and 2012 padded tarballs to a
+multiple of 10 KiB (for example express 2.5.8), and the registry still
+serves those files as they are.
 
 Uploads are idempotent and can run in parallel, also through several
 instances, so a whole folder can be pushed in one go:
